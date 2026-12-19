@@ -122,6 +122,7 @@ warning at startup so the operator can confirm the choice was deliberate.
 | `docker.enabled` | bool | When true, greyproxy queries the Docker or Podman socket to resolve source IPs to container names in the activity log and rule matcher. |
 | `docker.socket` | string | Path to the Docker/Podman socket. Defaults to `/var/run/docker.sock`. |
 | `docker.cacheTTL` | duration | How long resolved container names are cached. Go duration syntax (for example `30s`, `1m`). |
+| `upstreamDNS` | list of strings | DNS servers (`ip` or `ip:port`, port 53 by default) used to resolve the destinations of proxied connections, tried in order, with no fallback to the system resolver. Empty (the default): the system resolver, then the OS resolver. See [Upstream Resolution](#upstream-resolution). An entry that isn't an IP address stops greyproxy at startup. |
 
 ## Default Ports
 
@@ -153,6 +154,53 @@ Greyproxy auto-detects the system DNS resolver at startup (`/etc/resolv.conf` on
 ```
 
 The DNS cache is persisted to SQLite so that resolutions survive restarts.
+
+## Upstream Resolution
+
+The proxy services resolve their destinations through the `resolver` plugin. By default it queries the system resolver (the first `nameserver` in `/etc/resolv.conf`) and falls back to the OS resolver.
+
+Set `greyproxy.upstreamDNS` when the system resolver gives answers the proxy must not dial. The case it exists for: greyproxy in a Docker container with an [SNI listener](#sni-listener) whose clients find it through network aliases for real hostnames. Docker's embedded DNS (`127.0.0.11`, the container's system resolver) answers those aliases with the proxy's own address, also when the proxy itself asks. With `upstreamDNS`, greyproxy asks only the listed servers, in order (the first with an answer wins), and never the system or OS resolver:
+
+```yaml
+greyproxy:
+  # ...
+  upstreamDNS:
+    - 10.1.12.22   # the host's resolvers, as in its own /etc/resolv.conf
+    - 10.1.12.250
+```
+
+IP-literal destinations are used as they are, without a query.
+
+## SNI Listener
+
+A service with handler `sni` forwards TLS connections by their server name. A client that resolves a hostname to the proxy (a DNS record or Docker network alias) and connects to it gets the real destination: greyproxy reads the ClientHello, takes the SNI as the destination, applies the service's bypass (rules, pending requests, silent mode and the activity log, keyed by that hostname, method `SNI`), dials `<server name>:<port>` itself and replays the ClientHello. TLS is never terminated or inspected: the handshake and the session pass through untouched, so the client verifies the real server's certificate. This suits clients that ignore proxy settings.
+
+```yaml
+services:
+  - name: sni-proxy
+    addr: "0.0.0.0:443"
+    handler:
+      type: sni
+    listener:
+      type: tcp
+    admission: admission-0
+    bypass: bypass-0
+    resolver: resolver-0
+```
+
+| Handler metadata | Default | Description |
+|------------------|---------|-------------|
+| `targetPort` | the port the client connected to | Destination port. |
+| `readTimeout` | `15s` | How long to wait for the ClientHello. |
+
+Refused, with a TLS alert where the client can report it:
+
+- anything that isn't a TLS ClientHello (closed at once);
+- a ClientHello without a server name, or with an IP literal or a non-DNS name (`unrecognized_name`);
+- a destination the rules block (`access_denied`);
+- a destination that resolves back to this listener (`access_denied`, logged as a loop). Pair the listener with `upstreamDNS` when aliases point clients at it.
+
+The listener has no auther (TLS carries no proxy credentials), so the client is identified by its source IP (`unknown-<ip>`), or by container name with `docker.enabled`. The ClientHello must arrive in a single TLS record. Traffic limiters and observers configured on the service are not applied.
 
 ## Runtime Settings
 

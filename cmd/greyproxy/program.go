@@ -76,6 +76,13 @@ func (p *program) Start(s service.Service) error {
 		return err
 	}
 
+	// A bad greyproxy.upstreamDNS must stop the start: building the greyproxy
+	// service only warns on errors, and the services would then run without
+	// the rule engine and resolver plugins.
+	if _, err := greyproxy_plugins.ParseUpstreamDNS(viper.GetStringSlice("greyproxy.upstreamDNS")); err != nil {
+		return fmt.Errorf("greyproxy.upstreamDNS: %w", err)
+	}
+
 	if outputFormat != "" {
 		if err := cfg.Write(os.Stdout, outputFormat); err != nil {
 			return err
@@ -1010,9 +1017,19 @@ func (p *program) buildGreyproxyService() error {
 	autherPlugin := greyproxy_plugins.NewAuther()
 	admissionPlugin := greyproxy_plugins.NewAdmission()
 	bypassPlugin := greyproxy_plugins.NewBypass(shared.DB, shared.Cache, shared.Bus, shared.Waiters, shared.ConnTracker, dockerResolver, allowAllManager)
-	sysDNS := systemDNSServers()[0]
-	resolverPlugin := greyproxy_plugins.NewResolver(shared.Cache, sysDNS)
-	log.Infof("dns resolver: upstream connections will resolve via %s", sysDNS)
+	var resolverPlugin *greyproxy_plugins.Resolver
+	if len(gaCfg.UpstreamDNS) > 0 {
+		servers, err := greyproxy_plugins.ParseUpstreamDNS(gaCfg.UpstreamDNS)
+		if err != nil {
+			return fmt.Errorf("greyproxy.upstreamDNS: %w", err)
+		}
+		resolverPlugin = greyproxy_plugins.NewUpstreamResolver(shared.Cache, servers)
+		log.Infof("dns resolver: upstream connections will resolve via %s only (greyproxy.upstreamDNS)", strings.Join(servers, ", "))
+	} else {
+		sysDNS := systemDNSServers()[0]
+		resolverPlugin = greyproxy_plugins.NewResolver(shared.Cache, sysDNS)
+		log.Infof("dns resolver: upstream connections will resolve via %s", sysDNS)
+	}
 
 	_ = registry.AutherRegistry().Register(gaCfg.Auther, autherPlugin)
 	_ = registry.AdmissionRegistry().Register(gaCfg.Admission, admissionPlugin)

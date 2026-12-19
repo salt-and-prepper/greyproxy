@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,23 +34,48 @@ type forwardCacheEntry struct {
 }
 
 // Resolver implements resolver.Resolver.
-// It resolves hostnames to IPs using the system DNS server directly via
-// miekg/dns so that the actual record TTL can be used in the forward cache.
-// This prevents DNS saturation under load. Falls back to net.DefaultResolver
-// (with a fixed TTL) when the raw query fails.
+// It resolves hostnames to IPs by querying DNS servers directly via miekg/dns
+// so that the actual record TTL can be used in the forward cache. This
+// prevents DNS saturation under load.
+//
+// NewResolver queries the system resolver and falls back to
+// net.DefaultResolver (with a fixed TTL) when the raw query fails.
+// NewUpstreamResolver queries only the configured servers, in order, and never
+// falls back (greyproxy.upstreamDNS).
 type Resolver struct {
-	cache     *greyproxy.DNSCache
-	dnsServer string // "host:port" of the system resolver, e.g. "127.0.0.53:53"
-	log       logger.Logger
+	cache      *greyproxy.DNSCache
+	servers    []string // "host:port" of the DNS servers to query, in order, e.g. "127.0.0.53:53"
+	osFallback bool     // fall back to net.DefaultResolver when no server answers
+	log        logger.Logger
 
 	fwdMu  sync.RWMutex
 	fwdMap map[string]forwardCacheEntry // "network:host" -> IPs
 }
 
+// NewResolver returns a resolver that queries dnsServer (the system resolver)
+// and falls back to the OS resolver.
 func NewResolver(cache *greyproxy.DNSCache, dnsServer string) *Resolver {
+	var servers []string
+	if dnsServer != "" {
+		servers = []string{dnsServer}
+	}
+	return newResolver(cache, servers, true)
+}
+
+// NewUpstreamResolver returns a resolver that queries only servers, in order,
+// and never falls back to the OS resolver. Use it when the host's own resolver
+// gives answers the proxy must not dial: in a container, Docker's embedded DNS
+// answers network aliases, and an alias that points clients at the proxy
+// (the SNI listener) would point the proxy at itself.
+func NewUpstreamResolver(cache *greyproxy.DNSCache, servers []string) *Resolver {
+	return newResolver(cache, servers, false)
+}
+
+func newResolver(cache *greyproxy.DNSCache, servers []string, osFallback bool) *Resolver {
 	return &Resolver{
-		cache:     cache,
-		dnsServer: dnsServer,
+		cache:      cache,
+		servers:    servers,
+		osFallback: osFallback,
 		log: logger.Default().WithFields(map[string]any{
 			"kind":     "resolver",
 			"resolver": "greyproxy",
@@ -58,8 +84,42 @@ func NewResolver(cache *greyproxy.DNSCache, dnsServer string) *Resolver {
 	}
 }
 
+// ParseUpstreamDNS validates greyproxy.upstreamDNS entries: IP addresses with
+// an optional port ("10.0.0.53", "10.0.0.53:5353", "[fd00::53]:53", "fd00::53"),
+// returned as "host:port" with port 53 by default. Hostnames are refused: the
+// servers are what resolves names.
+func ParseUpstreamDNS(entries []string) ([]string, error) {
+	var servers []string
+	for _, e := range entries {
+		e = strings.TrimSpace(e)
+		host, port := e, "53"
+		if h, p, err := net.SplitHostPort(e); err == nil {
+			host, port = h, p
+		}
+		if net.ParseIP(host) == nil {
+			return nil, fmt.Errorf("%q is not an IP address (with an optional :port)", e)
+		}
+		if n, err := net.LookupPort("udp", port); err != nil || n <= 0 {
+			return nil, fmt.Errorf("%q has an invalid port", e)
+		}
+		servers = append(servers, net.JoinHostPort(host, port))
+	}
+	return servers, nil
+}
+
+// Servers returns the DNS servers the resolver queries, in order.
+func (r *Resolver) Servers() []string {
+	return append([]string(nil), r.servers...)
+}
+
 func (r *Resolver) Resolve(ctx context.Context, network, host string, opts ...resolver.Option) ([]net.IP, error) {
 	r.log.Debugf("resolve: %s/%s", host, network)
+
+	// An IP literal needs no lookup (and an upstream-only resolver has no OS
+	// fallback to turn it back into itself).
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}, nil
+	}
 
 	key := network + ":" + host
 
@@ -99,18 +159,24 @@ func (r *Resolver) Resolve(ctx context.Context, network, host string, opts ...re
 	return ips, nil
 }
 
-// lookup resolves host using the system DNS server directly when possible so
-// we get the real record TTL. Falls back to net.DefaultResolver with a fixed
-// TTL when the raw query fails (mDNS, split-horizon DNS, /etc/hosts entries
-// that are not in the static gost hosts table, etc.).
+// lookup resolves host by querying the DNS servers directly, in order, so we
+// get the real record TTL; the first server with an answer wins. Without an
+// answer it falls back to net.DefaultResolver with a fixed TTL (mDNS,
+// split-horizon DNS, /etc/hosts entries that are not in the static gost hosts
+// table, etc.), unless the resolver is upstream-only.
 func (r *Resolver) lookup(ctx context.Context, network, host string) ([]net.IP, time.Duration, error) {
-	if r.dnsServer != "" {
-		ips, ttl, err := rawDNSLookup(ctx, r.dnsServer, host, network)
+	for _, server := range r.servers {
+		ips, ttl, err := rawDNSLookup(ctx, server, host, network)
 		if err == nil && len(ips) > 0 {
 			return ips, ttl, nil
 		}
-		r.log.Debugf("raw DNS query for %s failed (%v), falling back to OS resolver", host, err)
+		r.log.Debugf("raw DNS query for %s via %s failed (%v)", host, server, err)
 	}
+
+	if !r.osFallback {
+		return nil, 0, fmt.Errorf("no answer from %s", strings.Join(r.servers, ", "))
+	}
+	r.log.Debugf("falling back to OS resolver for %s", host)
 
 	ips, err := net.DefaultResolver.LookupIP(ctx, networkToIPVersion(network), host)
 	return ips, fallbackForwardCacheTTL, err

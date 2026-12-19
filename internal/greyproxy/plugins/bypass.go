@@ -292,14 +292,17 @@ func ResolveIdentity(clientID, srcIP string) (containerName, containerID string)
 	return fmt.Sprintf("unknown-%s", ip), ""
 }
 
-// methodFromService maps a gost service name (e.g. "http-proxy", "socks5") to the
-// protocol label stored in request_logs. Falls back to "unknown".
+// methodFromService maps a gost service name (e.g. "http-proxy", "socks5",
+// "sni-proxy") to the protocol label stored in request_logs. Falls back to
+// "unknown".
 func methodFromService(service string) string {
 	switch {
 	case strings.Contains(service, "http"):
 		return "HTTP"
 	case strings.Contains(service, "socks"):
 		return "SOCKS5"
+	case strings.Contains(service, "sni"):
+		return "SNI"
 	default:
 		return "unknown"
 	}

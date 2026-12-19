@@ -13,6 +13,8 @@ func TestMethodFromService(t *testing.T) {
 		{"http", "HTTP"},
 		{"socks5", "SOCKS5"},
 		{"socks", "SOCKS5"},
+		{"sni-proxy", "SNI"},
+		{"sni", "SNI"},
 		{"tcp-forward", "unknown"},
 		{"", "unknown"},
 	}

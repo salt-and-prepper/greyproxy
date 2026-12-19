@@ -9,7 +9,14 @@ their build information from vulnerability scanners.
 What differs from upstream:
 
 - **Dependencies:** Go toolchain and `golang.org/x/*` modules updated (see
-  the commit log). No functional changes.
+  the commit log).
+- **SNI listener** (`0.4.5-ellwood.2`): a `sni` handler that forwards TLS
+  connections by their server name, through greyproxy's rules and activity
+  log, without terminating TLS; and `greyproxy.upstreamDNS`, which resolves
+  proxied destinations through the listed servers only. See
+  [SNI Listener](docs/configuration.md#sni-listener). For clients that
+  ignore proxy settings, reaching the proxy through DNS or Docker network
+  aliases.
 - **Releases:** tags `v<upstream version>-ellwood.<n>` build static
   `linux/amd64` and `linux/arm64` binaries with
   [`.github/workflows/release.yml`](.github/workflows/release.yml). They are
