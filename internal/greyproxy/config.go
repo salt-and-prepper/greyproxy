@@ -14,6 +14,12 @@ type Config struct {
 	Notifications NotificationsConfig `yaml:"notifications" json:"notifications"`
 	Docker        DockerConfig        `yaml:"docker" json:"docker"`
 	Middlewares   []MiddlewareConfig  `yaml:"middlewares,omitempty" json:"middlewares,omitempty"`
+
+	// UpstreamDNS, when set, lists the DNS servers ("ip" or "ip:port", port
+	// 53 by default) the resolver plugin queries for upstream connections,
+	// in order, with no fallback to the system resolver. Empty: the system
+	// resolver (/etc/resolv.conf), then the OS resolver.
+	UpstreamDNS []string `yaml:"upstreamDNS,omitempty" json:"upstreamDNS,omitempty"`
 }
 
 // NotificationsConfig controls OS desktop notifications for pending requests.
